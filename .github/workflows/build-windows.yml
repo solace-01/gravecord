@@ -52,8 +52,16 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: |
-          rustup show active-toolchain
-          if ($LASTEXITCODE -ne 0) { throw "Failed to initialize Rust toolchain from rust-toolchain.toml" }
+          $match = Select-String -Path rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $match) { throw "Could not read channel from rust-toolchain.toml" }
+          $channel = $match.Matches[0].Groups[1].Value
+          $toolchain = $channel -replace '-(x86_64|aarch64|i686)-pc-windows-(msvc|gnu)$', ''
+          "RUSTUP_TOOLCHAIN=$toolchain" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $env:RUSTUP_TOOLCHAIN = $toolchain
+          rustup toolchain install $toolchain --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install Rust toolchain $toolchain" }
+          rustc --version
+          cargo --version
 
       - name: Fetch pinned Zed GPUI and apply patch
         env:
