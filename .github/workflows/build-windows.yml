@@ -1,0 +1,126 @@
+name: Build Windows Portable
+
+on:
+  workflow_dispatch:
+    inputs:
+      zed_commit:
+        description: 'Pinned zed-industries/zed commit SHA for GPUI'
+        required: true
+        type: string
+        default: 'b5cd310b3b54dfc659fcc06453e6358843dfe216'
+      static_crt:
+        description: 'Link static MSVC CRT (-C target-feature=+crt-static)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-portable:
+    name: Build Windows x64 Portable
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure LLVM and NASM
+        run: |
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path "$llvmBin\libclang.dll")) {
+            throw "Expected libclang.dll at $llvmBin"
+          }
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $nasm = Get-Command nasm -ErrorAction SilentlyContinue
+          if (-not $nasm -or $nasm.Source -like '*Microsoft*') {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NASM" }
+            $nasmDir = 'C:\Program Files\NASM'
+            if (-not (Test-Path "$nasmDir\nasm.exe")) {
+              throw "Expected nasm.exe at $nasmDir"
+            }
+            $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { throw "Failed to initialize Rust toolchain from rust-toolchain.toml" }
+
+      - name: Fetch pinned Zed GPUI and apply patch
+        env:
+          ZED_COMMIT: ${{ inputs.zed_commit }}
+        run: |
+          if ($env:ZED_COMMIT -notmatch '^[0-9a-fA-F]{40}$') {
+            throw "Invalid zed_commit SHA: '$env:ZED_COMMIT' (expected 40 hex characters)"
+          }
+          New-Item -ItemType Directory -Force -Path vendor/zed | Out-Null
+          git -C vendor/zed init
+          git -C vendor/zed remote add origin https://github.com/zed-industries/zed.git
+          git -C vendor/zed fetch --depth 1 origin $env:ZED_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch zed commit $env:ZED_COMMIT" }
+          git -C vendor/zed checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Failed to checkout FETCH_HEAD" }
+          git -C vendor/zed apply ../../patches/gpui.patch
+          if ($LASTEXITCODE -ne 0) { throw "Failed to apply patches/gpui.patch" }
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-static-crt-${{ inputs.static_crt }}
+
+      - name: Build gravecord (release)
+        env:
+          STATIC_CRT: ${{ inputs.static_crt }}
+        run: |
+          if ($env:STATIC_CRT -eq 'true') {
+            $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          }
+          cargo build --release --locked -p gravecord
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+      - name: Package portable bundle and SHA256SUMS.txt
+        run: |
+          $stage = Join-Path $PWD 'dist/gravecord-portable'
+          $zipPath = Join-Path $PWD 'dist/gravecord-portable-windows-x64.zip'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $PWD 'dist')
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'app') | Out-Null
+
+          Copy-Item -LiteralPath 'target/release/gravecord.exe' -Destination (Join-Path $stage 'gravecord.exe')
+          Copy-Item -LiteralPath 'app/assets' -Destination (Join-Path $stage 'app/assets') -Recurse
+
+          $files = Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName
+          $sums = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $rel = [System.IO.Path]::GetRelativePath($stage, $file.FullName).Replace('\', '/')
+            "$hash  $rel"
+          }
+          $sums | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding utf8NoBOM
+
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash -LiteralPath (Join-Path $stage 'gravecord.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @"
+          ### Portable Windows Build Summary
+          - **gravecord.exe SHA-256:** ``$exeHash``
+          - **Archive SHA-256:** ``$zipHash``
+          - **Static CRT:** ``${{ inputs.static_crt }}``
+          - **Zed commit:** ``${{ inputs.zed_commit }}``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gravecord-portable-windows-x64
+          path: dist/gravecord-portable-windows-x64.zip
+          retention-days: 14
+          if-no-files-found: error
