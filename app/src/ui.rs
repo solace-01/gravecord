@@ -3633,6 +3633,11 @@ impl Root {
                     return;
                 };
                 self.rest_captcha_answered(&key, &body);
+                if body["body"]["fork_safe_mode"].as_bool() == Some(true)
+                    && let Some(msg) = body["body"]["message"].as_str()
+                {
+                    self.put_app_toast(msg.to_owned(), false, cx);
+                }
                 self.profile_answered(&key, &body);
                 if let Some(orig) = key.strip_prefix("attachment-refresh:") {
                     // Module 740024 (`679164.AN`): copy refreshed signed attachment CDN URL (or fallback to original).

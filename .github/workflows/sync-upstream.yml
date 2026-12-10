@@ -1,0 +1,201 @@
+name: Sync Upstream
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    name: Check & Sync LoreanXavier/gravecord
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream main
+        id: fetch
+        run: |
+          BASE_BRANCH="${GITHUB_REF_NAME:-main}"
+          echo "base_branch=$BASE_BRANCH" >> "$GITHUB_OUTPUT"
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream https://github.com/LoreanXavier/gravecord.git
+          else
+            git remote add upstream https://github.com/LoreanXavier/gravecord.git
+          fi
+          git fetch upstream main
+
+          COMMIT_COUNT=$(git rev-list --count HEAD..upstream/main)
+          SHORT_SHA=$(git rev-parse --short upstream/main)
+          echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$COMMIT_COUNT" -eq 0 ]; then
+            {
+              echo "## Upstream Sync"
+              echo ""
+              echo "Already up to date with \`LoreanXavier/gravecord\` (\`main\`). No new commits to merge."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Static security & build scan on upstream diff
+        id: scan
+        if: steps.fetch.outputs.skip != 'true'
+        run: |
+          CHANGED_FILES=$(git diff --name-only HEAD..upstream/main)
+
+          SENSITIVE_FILES=$(echo "$CHANGED_FILES" | grep -E '(^|/)build\.rs$|(^|/)Cargo\.toml$|(^|/)Cargo\.lock$|^patches/|^xtask/|^crates/dc-setup/|^\.github/' || true)
+          WORKFLOW_FILES=$(echo "$CHANGED_FILES" | grep -E '^\.github/workflows/' || true)
+          if [ -n "$WORKFLOW_FILES" ]; then
+            echo "touches_workflows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "touches_workflows=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          ADDED_LINES=$(git diff -U0 HEAD..upstream/main | grep -E '^\+[^+]' || true)
+          URL_HITS=$(echo "$ADDED_LINES" | grep -E 'https?://|discord(app)?\.com/api/webhooks|[0-9]{1,3}(\.[0-9]{1,3}){3}' | head -n 25 || true)
+          EXEC_HITS=$(echo "$ADDED_LINES" | grep -E 'Command::new|ShellExecute|CreateProcess' | head -n 25 || true)
+          CRED_HITS=$(echo "$ADDED_LINES" | grep -iE 'CredRead|CredentialManager|Local Storage|leveldb|cookies\.json|storage\.json|token' | head -n 25 || true)
+          BYTES_HITS=$(echo "$ADDED_LINES" | grep -E 'include_bytes!' | head -n 25 || true)
+
+          PINNED_ZED=$(grep -E "default: '[0-9a-fA-F]{40}'" .github/workflows/build-windows.yml | sed -E "s/.*'([0-9a-fA-F]{40})'.*/\1/" | head -n 1 || true)
+          UPSTREAM_ZED=$(git show upstream/main:README.md | grep -oE 'vendor/zed checkout [0-9a-fA-F]{40}' | awk '{print $3}' | head -n 1 || true)
+          LOCAL_RUST=$(grep -E '^\s*channel\s*=' rust-toolchain.toml | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          UPSTREAM_RUST=$(git show upstream/main:rust-toolchain.toml 2>/dev/null | grep -E '^\s*channel\s*=' | sed -E 's/.*"([^"]+)".*/\1/' || true)
+
+          ZED_NOTE="Unchanged (\`${PINNED_ZED:-unknown}\`)"
+          if [ -n "$UPSTREAM_ZED" ] && [ -n "$PINNED_ZED" ] && [ "$UPSTREAM_ZED" != "$PINNED_ZED" ]; then
+            ZED_NOTE="**CHANGED**: upstream README now pins \`$UPSTREAM_ZED\`, while \`.github/workflows/build-windows.yml\` defaults to \`$PINNED_ZED\`. Update \`zed_commit\` default in \`build-windows.yml\` before building!"
+          fi
+
+          RUST_NOTE="Unchanged (\`${LOCAL_RUST:-unknown}\`)"
+          if [ -n "$UPSTREAM_RUST" ] && [ -n "$LOCAL_RUST" ] && [ "$UPSTREAM_RUST" != "$LOCAL_RUST" ]; then
+            RUST_NOTE="**CHANGED**: \`rust-toolchain.toml\` moved from \`$LOCAL_RUST\` to \`$UPSTREAM_RUST\` (Windows build workflow reads \`rust-toolchain.toml\` automatically)."
+          fi
+
+          COMMITS_LIST=$(git log --oneline HEAD..upstream/main | sed 's/^/- /')
+
+          {
+            echo "## Upstream Sync Security & Build Scan"
+            echo ""
+            echo "**New upstream commits (${{ steps.fetch.outputs.commit_count }}):**"
+            echo "$COMMITS_LIST"
+            echo ""
+            echo "### Build Pin Checks"
+            echo "- **Zed GPUI commit:** $ZED_NOTE"
+            echo "- **Rust toolchain:** $RUST_NOTE"
+            echo ""
+            echo "### Sensitive File Changes"
+            if [ -n "$SENSITIVE_FILES" ]; then
+              echo '```'
+              echo "$SENSITIVE_FILES"
+              echo '```'
+            else
+              echo "None."
+            fi
+            echo ""
+            echo "### Added-Line Pattern Flags (Plain-English Review)"
+            if [ -n "$URL_HITS" ]; then
+              echo "**New URLs / IPs / Webhooks:**"
+              echo '```'
+              echo "$URL_HITS"
+              echo '```'
+            else
+              echo "- **New URLs / IPs / Webhooks:** None"
+            fi
+            if [ -n "$EXEC_HITS" ]; then
+              echo "**Process Execution (`Command::new` / `ShellExecute` / `CreateProcess`):**"
+              echo '```'
+              echo "$EXEC_HITS"
+              echo '```'
+            else
+              echo "- **Process Execution:** None"
+            fi
+            if [ -n "$CRED_HITS" ]; then
+              echo "**Credential / Token / Storage Mentions:**"
+              echo '```'
+              echo "$CRED_HITS"
+              echo '```'
+            else
+              echo "- **Credential / Token / Storage Mentions:** None"
+            fi
+            if [ -n "$BYTES_HITS" ]; then
+              echo "**Embedded Binary Data (`include_bytes!`):**"
+              echo '```'
+              echo "$BYTES_HITS"
+              echo '```'
+            else
+              echo "- **Embedded Binary Data (`include_bytes!`):** None"
+            fi
+          } > /tmp/sync-report.md
+
+          cat /tmp/sync-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Abort cleanly if upstream modified workflows
+        if: steps.fetch.outputs.skip != 'true' && steps.scan.outputs.touches_workflows == 'true'
+        run: |
+          {
+            echo ""
+            echo "> **Action Required — Manual Review Needed:**"
+            echo "> Upstream modified files under \`.github/workflows/\`. GitHub Actions will not auto-push workflow changes for safety."
+            echo "> Please copy this summary and paste it into Antigravity so it can review and apply the upstream update safely."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge upstream into sync branch and open PR
+        if: steps.fetch.outputs.skip != 'true' && steps.scan.outputs.touches_workflows != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT_SHA="${{ steps.fetch.outputs.short_sha }}"
+          BASE_BRANCH="${{ steps.fetch.outputs.base_branch }}"
+          SYNC_BRANCH="sync/upstream-$SHORT_SHA"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$SYNC_BRANCH"
+          if ! git merge upstream/main --no-edit; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+            {
+              echo ""
+              echo "> **Merge Conflict — Nothing Was Pushed:**"
+              echo "> Upstream changes conflicted with your personal fork's hardening hooks."
+              echo "> Copy this list and paste it into Antigravity to resolve cleanly:"
+              echo '```'
+              echo "$CONFLICTS"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git push -u origin "$SYNC_BRANCH"
+
+          {
+            cat /tmp/sync-report.md
+            echo ""
+            echo "### Next Steps"
+            echo "1. Review the scan results above."
+            echo "2. Click **Merge pull request**."
+            echo "3. Go to **Actions -> Build Windows Portable -> Run workflow** to build your updated \`gravecord.exe\`."
+          } > /tmp/pr-body.md
+
+          EXISTING_PR=$(gh pr list --head "$SYNC_BRANCH" --state open --json url --jq '.[0].url' || true)
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --body-file /tmp/pr-body.md
+          else
+            gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$SYNC_BRANCH" \
+              --title "Sync upstream gravecord ($SHORT_SHA)" \
+              --body-file /tmp/pr-body.md
+          fi

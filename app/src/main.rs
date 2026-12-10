@@ -699,6 +699,7 @@ fn run() -> Result<()> {
         && let Some(dir) = storage::data_dir()
     {
         dc_http::chromium::keep_tls_profile_in(dir.join("tls_profile.json"));
+        dc_http::fork_hardening::load_cached_build_number(&dir.join("build_number.json"));
         themes::init();
     }
     if let Some(error) = instance_error {
@@ -787,6 +788,13 @@ fn run() -> Result<()> {
         _ => None,
     };
     let handle = runtime.handle().clone();
+    if !storage::is_capture_run()
+        && let Some(dir) = storage::data_dir()
+    {
+        handle.spawn(dc_http::fork_hardening::refresh_build_number(
+            dir.join("build_number.json"),
+        ));
+    }
     // The Run value's arguments (`--start-minimized`, `--start-inactive`). Minimized only means anything with a signed
     // in session: the tray icon that brings the window back exists from then on, and the login screen has none.
     let flags = autostart::LaunchFlags {

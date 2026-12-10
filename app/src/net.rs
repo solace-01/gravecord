@@ -3596,6 +3596,11 @@ fn dispatch_rest_request(
         };
         if let Some(key) = key {
             let _ = updates.send(Update::Fetched { key, body: report });
+        } else if report["body"]["fork_safe_mode"].as_bool() == Some(true) {
+            let _ = updates.send(Update::Fetched {
+                key: "fork-safe-mode".to_owned(),
+                body: report,
+            });
         }
     });
 }

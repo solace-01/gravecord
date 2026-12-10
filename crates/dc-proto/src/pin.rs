@@ -4,6 +4,29 @@
 /// The web build the live client of the same desktop version reports (`client_build_number` of
 /// `TRAFFIC/login-page-logged-out.json`); the rest of the pin is the snapshot's (`design/snapshot/BUILD`).
 pub const CLIENT_BUILD_NUMBER: u32 = 688956;
+
+static LIVE_CLIENT_BUILD_NUMBER: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Active `client_build_number`: returns the refreshed value if set, otherwise [`CLIENT_BUILD_NUMBER`].
+pub fn client_build_number() -> u32 {
+    let live = LIVE_CLIENT_BUILD_NUMBER.load(std::sync::atomic::Ordering::Relaxed);
+    if live >= CLIENT_BUILD_NUMBER {
+        live
+    } else {
+        CLIENT_BUILD_NUMBER
+    }
+}
+
+/// Updates the runtime `client_build_number` if within a sane forward range of [`CLIENT_BUILD_NUMBER`].
+pub fn set_live_client_build_number(build: u32) -> bool {
+    if build >= CLIENT_BUILD_NUMBER && build <= CLIENT_BUILD_NUMBER.saturating_add(500_000) {
+        LIVE_CLIENT_BUILD_NUMBER.store(build, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
 pub const CLIENT_VERSION: &str = "1.0.9267";
 pub const RELEASE_CHANNEL: &str = "stable";
 /// `VERSION_HASH` in `WEB_BUILD.json`.

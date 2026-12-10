@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 
 pub mod chromium;
 pub mod download;
+pub mod fork_hardening;
 pub mod plain;
 pub mod redact;
 pub mod spotify;
@@ -1516,7 +1517,10 @@ impl Client {
                 request = request.header("x-captcha-session-id", session_id);
             }
         }
-        if let Some(context) = context {
+        let effective_context = context
+            .map(Cow::Borrowed)
+            .or_else(|| fork_hardening::default_context_properties(method, &route).map(Cow::Owned));
+        if let Some(context) = effective_context.as_deref() {
             request = request.header("x-context-properties", context);
         }
         if let Some(reason) = reason {
@@ -1863,9 +1867,13 @@ impl Client {
         captcha: Option<&CaptchaHeaders>,
     ) -> Result<Value, Error> {
         let diagnostic = diagnostic_route(route);
+        if let Some(blocked) = fork_hardening::check_safe_mode(&method, route, body, diagnostic) {
+            return Err(blocked);
+        }
         let super_props = self.resolve_super_properties(route, captcha);
         let mut last_retry_after = None;
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            fork_hardening::pace_request(&method, route).await;
             let asked = std::time::Instant::now();
             let response = match client {
                 Some(client) => {
@@ -1896,11 +1904,13 @@ impl Client {
             let status = response.status();
             let has_set_cookie = response.headers().contains_key(reqwest::header::SET_COOKIE);
             let content_type = content_type(response.headers());
+            fork_hardening::record_response_headers(&method, route, response.headers());
             debug!("{method} {}: {status}", log_path(route));
             if has_set_cookie {
                 chromium::sync_kept_cookies();
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
+                let rl_headers = response.headers().clone();
                 let body: Value = response.json().await.unwrap_or(Value::Null);
                 if single_shot(&method, route) || captcha.is_some() {
                     // A purchase, quest claim/enroll, or solved CAPTCHA token is never sent a second time.
@@ -1917,7 +1927,7 @@ impl Client {
                     });
                 }
                 last_retry_after = body["retry_after"].as_f64();
-                let wait = retry_after(&body);
+                let wait = fork_hardening::record_429(&method, route, &rl_headers, &body);
                 warn!(
                     "{} rate limited for {wait:?}, attempt {attempt}",
                     log_path(route)

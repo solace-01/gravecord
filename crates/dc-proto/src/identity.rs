@@ -173,7 +173,7 @@ impl Identity {
             "browser_user_agent": pin::USER_AGENT,
             "browser_version": pin::ELECTRON_VERSION,
             "os_build_revision": system.os_build_revision,
-            "client_build_number": pin::CLIENT_BUILD_NUMBER,
+            "client_build_number": pin::client_build_number(),
             "client_event_source": null,
             "launch_signature": launch.launch_signature,
             "client_app_state": if focused { "focused" } else { "unfocused" },
